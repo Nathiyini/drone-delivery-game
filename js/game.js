@@ -1,0 +1,678 @@
+const { levels, phases } = window.DroneGameData;
+
+const $ = (selector) => document.querySelector(selector);
+const canvas = $("#flight-canvas");
+const context = canvas.getContext("2d");
+const elements = {
+  status: $("#status-message"),
+  overlay: $("#flight-overlay"),
+  title: $("#phase-title"),
+  levelTitle: $("#mission-title"),
+  levelIndicator: $("#level-indicator"),
+  levelBadge: $("#level-badge"),
+  footerLevel: $("#footer-level"),
+  score: $("#score-value"),
+  timer: $("#timer-value"),
+  lives: $("#lives-value"),
+  phase: $("#phase-value"),
+  progress: $("#progress-value"),
+  progressBar: $("#progress-bar"),
+  levelGrid: $("#level-grid"),
+  selectedLevelName: $("#selected-level-name"),
+  selectedLevelProgress: $("#selected-level-progress"),
+  grid: $("#phase-grid"),
+  picker: $("#phase-picker"),
+  controls: $("#flight-controls"),
+  results: $("#result-controls"),
+  instruction: $("#control-instruction"),
+  controlTitle: $("#control-title"),
+  fly: $("#fly-button"),
+  pause: $("#pause-button"),
+  restart: $("#restart-button"),
+  announcer: $("#announcer"),
+  sceneLabel: $("#scene-label"),
+  sound: $("#sound-toggle")
+};
+
+const STORAGE_KEY = "g0268-first-flight-progress";
+const state = {
+  screen: "select",
+  phase: null,
+  selectedLevel: 1,
+  checkpointIndex: 0,
+  altitude: null,
+  route: null,
+  lives: 3,
+  score: 0,
+  elapsed: 0,
+  unlocked: 1,
+  completed: [],
+  bestScores: {},
+  animationTime: 0,
+  flightProgress: 0,
+  collisionFlash: 0,
+  lastFrame: 0,
+  soundEnabled: false,
+  audio: null
+};
+
+function loadProgress() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+    state.unlocked = Math.max(1, Math.min(30, Number(saved.unlocked) || 1));
+    state.completed = Array.isArray(saved.completed)
+      ? saved.completed.filter((number) => Number.isInteger(number) && number >= 1 && number <= 30)
+      : [];
+    state.bestScores = saved.bestScores && typeof saved.bestScores === "object" ? saved.bestScores : {};
+    state.selectedLevel = Math.ceil(state.unlocked / 6);
+  } catch (error) {
+    console.warn("Could not load saved flight progress.", error);
+    state.unlocked = 1;
+    state.completed = [];
+    state.bestScores = {};
+  }
+}
+
+function saveProgress() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      unlocked: state.unlocked,
+      completed: state.completed,
+      bestScores: state.bestScores
+    }));
+  } catch (error) {
+    console.warn("Could not save flight progress.", error);
+    setStatus("Progress could not be saved on this device.");
+  }
+}
+
+function setStatus(message) {
+  elements.status.textContent = message;
+  elements.announcer.textContent = message;
+}
+
+function updatePhaseGrid() {
+  const selectedLevel = levels[state.selectedLevel - 1] || levels[0];
+  state.selectedLevel = selectedLevel.number;
+  updateLevelHeader(selectedLevel);
+
+  elements.levelGrid.replaceChildren();
+  levels.forEach((level) => {
+    const unlocked = level.firstPhase <= state.unlocked;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `level-tab${unlocked ? " unlocked" : ""}${level.number === selectedLevel.number ? " selected" : ""}`;
+    button.textContent = `L${String(level.number).padStart(2, "0")}`;
+    button.setAttribute("aria-label", `Level ${level.number}: ${level.title}${unlocked ? "" : ", locked"}`);
+    button.disabled = !unlocked;
+    if (unlocked) {
+      button.addEventListener("click", () => {
+        state.selectedLevel = level.number;
+        updatePhaseGrid();
+        updateHud();
+      });
+    }
+    elements.levelGrid.append(button);
+  });
+
+  const unlockedInLevel = Math.max(0, Math.min(6, state.unlocked - selectedLevel.firstPhase + 1));
+  elements.selectedLevelName.textContent = `LEVEL ${String(selectedLevel.number).padStart(2, "0")} · ${selectedLevel.title.toUpperCase()}`;
+  elements.selectedLevelProgress.textContent = `${unlockedInLevel} / 6 AVAILABLE`;
+  elements.grid.replaceChildren();
+  phases.filter((phase) => phase.level === selectedLevel.number).forEach((phase) => {
+    const button = document.createElement("button");
+    const unlocked = phase.number <= state.unlocked;
+    const completed = state.completed.includes(phase.number);
+    button.type = "button";
+    button.className = `phase-button${unlocked ? " unlocked" : ""}${completed ? " completed" : ""}${state.phase?.number === phase.number ? " current" : ""}`;
+    button.textContent = String(phase.levelPhase).padStart(2, "0");
+    button.setAttribute("aria-label", `Level ${phase.level}, phase ${phase.levelPhase}, global phase ${phase.number}${completed ? ", completed" : ""}${unlocked ? "" : ", locked"}`);
+    button.disabled = !unlocked;
+    if (unlocked) button.addEventListener("click", () => startPhase(phase.number));
+    elements.grid.append(button);
+  });
+}
+
+function updateLevelHeader(level) {
+  const words = level.title.split(" ");
+  const highlight = words.pop();
+  const accent = document.createElement("span");
+  accent.textContent = highlight;
+  elements.levelTitle.replaceChildren(document.createTextNode(`${words.join(" ")} `), accent);
+  elements.levelIndicator.textContent = `LEVEL ${String(level.number).padStart(2, "0")} / 05 · PHASES ${String(level.firstPhase).padStart(2, "0")}–${String(level.lastPhase).padStart(2, "0")}`;
+  elements.levelBadge.textContent = String(level.number).padStart(2, "0");
+  elements.footerLevel.textContent = String(level.number).padStart(2, "0");
+}
+
+function updateHud() {
+  const phase = state.phase;
+  const level = phase ? levels[phase.level - 1] : levels[state.selectedLevel - 1];
+  elements.score.textContent = String(state.score).padStart(6, "0");
+  elements.timer.textContent = formatTime(state.elapsed);
+  elements.lives.textContent = `${"♥ ".repeat(Math.max(0, state.lives)).trim()}${state.lives ? "" : "—"}`;
+  elements.phase.textContent = `L${String(level.number).padStart(2, "0")} · ${phase ? String(phase.levelPhase).padStart(2, "0") : "—"}/06`;
+
+  if (phase) {
+    const cleared = state.screen === "won" ? phase.checkpoints.length : state.checkpointIndex;
+    elements.progress.textContent = `${cleared} / ${phase.checkpoints.length}`;
+    elements.progressBar.style.width = `${Math.round(cleared / phase.checkpoints.length * 100)}%`;
+  } else {
+    elements.progress.textContent = "—";
+    elements.progressBar.style.width = "0%";
+  }
+}
+
+function formatTime(seconds) {
+  const total = Math.floor(seconds);
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+
+function startPhase(number) {
+  const phase = phases[number - 1];
+  if (!phase || number > state.unlocked) return;
+  state.phase = phase;
+  state.selectedLevel = phase.level;
+  state.screen = "playing";
+  state.checkpointIndex = 0;
+  state.altitude = null;
+  state.route = null;
+  state.lives = phase.lives;
+  state.elapsed = 0;
+  state.flightProgress = 0;
+  state.collisionFlash = 0;
+  $("#phase-picker").hidden = true;
+  elements.controls.hidden = false;
+  elements.results.hidden = true;
+  elements.pause.hidden = false;
+  elements.restart.hidden = false;
+  elements.title.textContent = phase.title;
+  elements.controlTitle.textContent = `${phase.difficulty} · ${phase.checkpoints.length} CHECKPOINTS`;
+  elements.sceneLabel.textContent = `NEO CITY / L${phase.level} P${phase.levelPhase} · ${number}/30`;
+  elements.overlay.replaceChildren();
+  resetSelection();
+  setStatus(`Level ${phase.level}, phase ${phase.levelPhase} of 6 (global phase ${number} of 30): systems ready.`);
+  updateHud();
+  updatePhaseGrid();
+}
+
+function resetSelection() {
+  state.altitude = null;
+  state.route = null;
+  document.querySelectorAll(".choice-button").forEach((button) => button.classList.remove("selected"));
+  elements.fly.disabled = true;
+  updateInstruction();
+}
+
+function updateInstruction() {
+  if (!state.phase) return;
+  const checkpoint = state.phase.checkpoints[state.checkpointIndex];
+  if (!checkpoint) return;
+  elements.instruction.textContent = `CHECKPOINT ${checkpoint.index} / ${state.phase.checkpoints.length} — ${checkpoint.hint}`;
+  elements.fly.querySelector("span").textContent = state.altitude && state.route ? "FLY CHECKPOINT" : "SELECT ROUTE";
+}
+
+function choose(kind, value) {
+  if (state.screen !== "playing") return;
+  state[kind] = value;
+  document.querySelectorAll(`.choice-button[data-choice="${kind}"]`).forEach((button) => {
+    button.classList.toggle("selected", button.dataset.value === value);
+  });
+  elements.fly.disabled = !state.altitude || !state.route;
+  updateInstruction();
+}
+
+function flyCheckpoint() {
+  if (state.screen !== "playing" || !state.altitude || !state.route) return;
+  const checkpoint = state.phase.checkpoints[state.checkpointIndex];
+  if (!checkpoint) return;
+
+  const safe = state.altitude === checkpoint.altitude && state.route === checkpoint.route;
+  if (safe) {
+    const bonus = Math.max(80, 320 - Math.floor(state.elapsed * 2));
+    state.score += bonus;
+    state.flightProgress = 1;
+    state.screen = "flying";
+    setStatus(`Clear air — ${checkpoint.obstacle} avoided. +${bonus} points.`);
+    playTone(680, .09);
+  } else {
+    state.lives -= 1;
+    state.collisionFlash = 1;
+    state.flightProgress = 1;
+    state.screen = "impact";
+    setStatus(`Collision with ${checkpoint.obstacle}. Correct route: ${checkpoint.altitude.toUpperCase()} / ${checkpoint.route.toUpperCase()}.`);
+    playTone(150, .18);
+  }
+  elements.controls.hidden = true;
+  updateHud();
+}
+
+function advanceFlight() {
+  if (state.screen !== "flying" && state.screen !== "impact") return;
+  if (state.screen === "impact" && state.lives <= 0) {
+    showResult("lost");
+    return;
+  }
+  state.checkpointIndex += 1;
+  if (state.checkpointIndex >= state.phase.checkpoints.length) {
+    showResult("won");
+    return;
+  }
+  state.screen = "playing";
+  state.flightProgress = 0;
+  resetSelection();
+  elements.controls.hidden = false;
+  const next = state.phase.checkpoints[state.checkpointIndex];
+  setStatus(`Checkpoint ${next.index} ahead — obstacle: ${next.obstacle}.`);
+  updateHud();
+}
+
+function showResult(result) {
+  state.screen = result;
+  elements.controls.hidden = true;
+  elements.pause.hidden = true;
+  elements.results.hidden = false;
+  elements.results.replaceChildren();
+  if (result === "won") {
+    const isFinalPhase = state.phase.number === phases.length;
+    const timeBonus = Math.max(0, 1200 - Math.floor(state.elapsed * 8));
+    const lifeBonus = state.lives * 250;
+    state.score += timeBonus + lifeBonus;
+    state.completed = Array.from(new Set([...state.completed, state.phase.number]));
+    state.bestScores[state.phase.number] = Math.max(state.bestScores[state.phase.number] || 0, state.score);
+    state.unlocked = Math.max(state.unlocked, Math.min(30, state.phase.number + 1));
+    state.selectedLevel = isFinalPhase ? 5 : phases[state.phase.number].level;
+    saveProgress();
+    if (isFinalPhase) {
+      setStatus("Campaign complete! All five levels and 30 phases delivered.");
+      elements.results.append(
+        makeOverlay("CAMPAIGN COMPLETE", `All 30 phases across five levels are complete. +${timeBonus + lifeBonus} bonus awarded.`, "Delivery network complete")
+      );
+      elements.results.append(
+        createButton("REPLAY FROM LEVEL 1", "primary-button", () => startPhase(1)),
+        createButton("PHASE SELECT", "secondary-button", showPhaseSelect)
+      );
+    } else {
+      setStatus(`Level ${state.phase.level}, phase ${state.phase.levelPhase} complete. Delivery confirmed.`);
+      elements.results.append(
+        makeOverlay("DELIVERY CONFIRMED", "Package delivered safely. Flight bonus awarded.", `+${timeBonus + lifeBonus} BONUS`)
+      );
+      const nextPhase = phases[state.phase.number];
+      const nextLabel = nextPhase.level !== state.phase.level
+        ? `NEXT LEVEL ${String(nextPhase.level).padStart(2, "0")} · PHASE 01`
+        : `NEXT PHASE · ${String(nextPhase.levelPhase).padStart(2, "0")} / 06`;
+      elements.results.append(
+        createButton(nextLabel, "primary-button", () => startPhase(nextPhase.number)),
+        createButton("PHASE SELECT", "secondary-button", showPhaseSelect)
+      );
+    }
+    playTone(880, .13);
+  } else {
+    setStatus("Flight failed. Restart this phase to make another delivery attempt.");
+    elements.results.append(makeOverlay("FLIGHT FAILED", "The drone has no lives remaining. Retry this phase and learn the safe route.", "MISSION INTERRUPTED"));
+    elements.results.append(
+      createButton("RETRY PHASE", "primary-button", () => startPhase(state.phase.number)),
+      createButton("PHASE SELECT", "secondary-button", showPhaseSelect)
+    );
+  }
+  updateHud();
+  updatePhaseGrid();
+}
+
+function makeOverlay(tag, message, title) {
+  const card = document.createElement("div");
+  card.className = "overlay-card";
+  const label = document.createElement("div");
+  label.className = "overlay-tag";
+  label.textContent = tag;
+  const heading = document.createElement("h3");
+  heading.textContent = title;
+  const detail = document.createElement("p");
+  detail.textContent = message;
+  card.append(label, heading, detail);
+  elements.overlay.replaceChildren(card);
+  return card;
+}
+
+function createButton(label, className, action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.textContent = label;
+  button.addEventListener("click", action);
+  return button;
+}
+
+function showPhaseSelect() {
+  state.screen = "select";
+  state.phase = null;
+  elements.controls.hidden = true;
+  elements.results.hidden = true;
+  elements.pause.hidden = true;
+  elements.restart.hidden = true;
+  elements.picker.hidden = false;
+  elements.title.textContent = "Flight manifest";
+  elements.controlTitle.textContent = "Choose a phase";
+  elements.overlay.replaceChildren();
+  elements.sceneLabel.textContent = "NEO CITY / 5 LEVELS · 30 PHASES";
+  setStatus("Select an unlocked level and phase to begin your flight.");
+  updateHud();
+  updatePhaseGrid();
+}
+
+function togglePause() {
+  if (state.screen === "playing") {
+    state.screen = "paused";
+    elements.controls.hidden = true;
+    elements.pause.textContent = "▶";
+    elements.pause.setAttribute("aria-label", "Resume flight");
+    makeOverlay("FLIGHT PAUSED", "Take a moment. Resume when you are ready.", "Holding position");
+    setStatus("Flight paused. Press Escape or resume to continue.");
+  } else if (state.screen === "paused") {
+    state.screen = "playing";
+    elements.overlay.replaceChildren();
+    elements.controls.hidden = false;
+    elements.pause.textContent = "Ⅱ";
+    elements.pause.setAttribute("aria-label", "Pause flight");
+    setStatus("Flight resumed. Check the route and continue.");
+  }
+}
+
+function setRestart() {
+  if (state.phase) startPhase(state.phase.number);
+}
+
+function playTone(frequency, duration) {
+  if (!state.soundEnabled) return;
+  try {
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContext) return;
+    state.audio = state.audio || new AudioContext();
+    const oscillator = state.audio.createOscillator();
+    const gain = state.audio.createGain();
+    oscillator.type = "sine";
+    oscillator.frequency.value = frequency;
+    gain.gain.setValueAtTime(.035, state.audio.currentTime);
+    gain.gain.exponentialRampToValueAtTime(.001, state.audio.currentTime + duration);
+    oscillator.connect(gain);
+    gain.connect(state.audio.destination);
+    oscillator.start();
+    oscillator.stop(state.audio.currentTime + duration);
+  } catch (error) {
+    console.warn("Could not play flight sound.", error);
+  }
+}
+
+function resizeCanvas() {
+  const bounds = canvas.getBoundingClientRect();
+  const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(bounds.width * pixelRatio);
+  canvas.height = Math.round(bounds.height * pixelRatio);
+  context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+}
+
+function drawCity(time) {
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!width || !height) return;
+  const sky = context.createLinearGradient(0, 0, 0, height);
+  sky.addColorStop(0, "#10273d");
+  sky.addColorStop(.58, "#0b2031");
+  sky.addColorStop(1, "#071522");
+  context.fillStyle = sky;
+  context.fillRect(0, 0, width, height);
+
+  const glow = context.createRadialGradient(width * .72, height * .32, 4, width * .72, height * .32, height * .7);
+  glow.addColorStop(0, "rgba(36,143,168,.2)");
+  glow.addColorStop(1, "rgba(36,143,168,0)");
+  context.fillStyle = glow;
+  context.fillRect(0, 0, width, height);
+
+  for (let i = 0; i < 50; i += 1) {
+    const x = (i * 97.31 + (time * .06) % width) % width;
+    const y = 16 + (i * 53.7) % (height * .47);
+    context.fillStyle = `rgba(150,218,236,${.13 + .15 * Math.sin(time * .001 + i)})`;
+    context.fillRect(x, y, 1, 1);
+  }
+
+  drawBuildingLayer(width, height, time, .15, "#10283b", 31, .48);
+  drawBuildingLayer(width, height, time, .34, "#0c2133", 47, .61);
+  drawBuildingLayer(width, height, time, .62, "#091a2a", 68, .75);
+
+  const roadY = height * .78;
+  const road = context.createLinearGradient(0, roadY, 0, height);
+  road.addColorStop(0, "rgba(21,57,76,.66)");
+  road.addColorStop(1, "rgba(6,17,29,.92)");
+  context.fillStyle = road;
+  context.fillRect(0, roadY, width, height - roadY);
+  context.strokeStyle = "rgba(72,201,220,.15)";
+  context.lineWidth = 1;
+  context.beginPath();
+  context.moveTo(0, roadY);
+  context.lineTo(width, roadY);
+  context.stroke();
+  for (let i = 0; i < 10; i += 1) {
+    const x = ((i * 119 + time * .09) % (width + 60)) - 30;
+    const y = roadY + 9 + (i % 3) * 11;
+    context.fillStyle = `rgba(70,206,222,${.08 + (i % 2) * .06})`;
+    context.fillRect(x, y, 18 + (i % 3) * 9, 1);
+  }
+}
+
+function drawBuildingLayer(width, height, time, speed, color, seed, baseRatio) {
+  const blockWidth = 62;
+  const offset = (time * speed * .025) % blockWidth;
+  context.fillStyle = color;
+  for (let i = -1; i < Math.ceil(width / blockWidth) + 1; i += 1) {
+    const x = i * blockWidth - offset;
+    const variation = ((i * 31 + seed) % 7 + 7) % 7;
+    const buildingWidth = blockWidth - 5 - variation;
+    const buildingHeight = height * (.15 + (((i * 19 + seed) % 11 + 11) % 11) * .022);
+    const y = height * baseRatio - buildingHeight;
+    context.fillRect(x, y, buildingWidth, buildingHeight);
+    context.fillStyle = "rgba(57,134,157,.12)";
+    context.fillRect(x + 4, y + 5, 1, buildingHeight - 5);
+    context.fillStyle = color;
+    if (speed > .3) {
+      for (let row = 0; row < Math.floor(buildingHeight / 13); row += 1) {
+        for (let col = 0; col < Math.floor(buildingWidth / 13); col += 1) {
+          if ((row * 3 + col * 7 + i + seed) % 5 === 0) continue;
+          context.fillStyle = "rgba(80,205,224,.13)";
+          context.fillRect(x + 8 + col * 13, y + 9 + row * 13, 3, 4);
+        }
+      }
+      context.fillStyle = color;
+    }
+  }
+}
+
+function drawDrone(x, y, time, scale) {
+  context.save();
+  context.translate(x, y + Math.sin(time * .003) * 3);
+  context.scale(scale, scale);
+  context.shadowColor = "rgba(69,217,237,.55)";
+  context.shadowBlur = 18;
+  context.strokeStyle = "#69d8e8";
+  context.lineWidth = 2;
+  context.beginPath();
+  context.moveTo(-26, -7);
+  context.lineTo(-12, 0);
+  context.lineTo(12, 0);
+  context.lineTo(26, -7);
+  context.stroke();
+  context.shadowBlur = 0;
+  [-25, 25].forEach((rotorX) => {
+    context.fillStyle = "#102a3b";
+    context.strokeStyle = "#9df2fb";
+    context.lineWidth = 1.5;
+    context.beginPath();
+    context.ellipse(rotorX, -9, 8, 3, 0, 0, Math.PI * 2);
+    context.fill();
+    context.stroke();
+    context.fillStyle = "#55d9e8";
+    context.beginPath();
+    context.arc(rotorX, -9, 2, 0, Math.PI * 2);
+    context.fill();
+  });
+  context.fillStyle = "#d9faff";
+  context.strokeStyle = "#4dcfe0";
+  context.lineWidth = 1.5;
+  context.beginPath();
+  context.moveTo(-13, -2);
+  context.lineTo(-8, -11);
+  context.lineTo(8, -11);
+  context.lineTo(14, -2);
+  context.lineTo(8, 5);
+  context.lineTo(-8, 5);
+  context.closePath();
+  context.fill();
+  context.stroke();
+  context.fillStyle = "#0a3445";
+  context.fillRect(-3, 5, 6, 8);
+  context.fillStyle = "#63eeff";
+  context.beginPath();
+  context.arc(0, 1, 2, 0, Math.PI * 2);
+  context.fill();
+  context.restore();
+}
+
+function drawDeliveryTarget(width, height, time) {
+  const x = width * .89;
+  const y = height * .47;
+  const pulse = .65 + Math.sin(time * .003) * .18;
+  context.save();
+  context.translate(x, y);
+  context.strokeStyle = `rgba(80,224,237,${pulse})`;
+  context.fillStyle = "rgba(12,39,53,.86)";
+  context.lineWidth = 1.5;
+  context.shadowColor = "rgba(69,217,237,.7)";
+  context.shadowBlur = 17;
+  context.beginPath();
+  context.roundRect(-15, -19, 30, 38, 6);
+  context.fill();
+  context.stroke();
+  context.shadowBlur = 0;
+  context.fillStyle = "#b5f9ff";
+  context.beginPath();
+  context.arc(0, -5, 4, 0, Math.PI * 2);
+  context.fill();
+  context.strokeStyle = "rgba(87,221,236,.55)";
+  context.beginPath();
+  context.moveTo(0, -30);
+  context.lineTo(0, -23);
+  context.moveTo(0, 23);
+  context.lineTo(0, 30);
+  context.moveTo(-25, 0);
+  context.lineTo(-18, 0);
+  context.moveTo(18, 0);
+  context.lineTo(25, 0);
+  context.stroke();
+  context.fillStyle = "rgba(154,210,224,.8)";
+  context.font = '8px Consolas, monospace';
+  context.textAlign = "center";
+  context.fillText("DELIVERY", 0, 39);
+  context.restore();
+}
+
+function drawObstacle(width, height, time) {
+  if (!state.phase || state.screen === "select") return;
+  const checkpoint = state.phase.checkpoints[state.checkpointIndex];
+  if (!checkpoint) return;
+  const approaching = ["playing", "paused"].includes(state.screen);
+  const progress = approaching ? (time * .00018) % 1 : Math.max(0, 1 - state.flightProgress);
+  const obstacleX = width * (.64 - progress * .24);
+  const centerY = height * .48 + (checkpoint.altitude === "high" ? -height * .13 : height * .12);
+  const size = 20 + progress * 27;
+  context.save();
+  context.translate(obstacleX, centerY);
+  context.strokeStyle = "rgba(124,155,177,.65)";
+  context.fillStyle = "rgba(17,42,59,.94)";
+  context.lineWidth = 2;
+  context.beginPath();
+  context.moveTo(-size, -size * .72);
+  context.lineTo(size, -size * .72);
+  context.lineTo(size * .7, size * .72);
+  context.lineTo(-size * .7, size * .72);
+  context.closePath();
+  context.fill();
+  context.stroke();
+  context.strokeStyle = "rgba(90,214,228,.26)";
+  context.beginPath();
+  context.moveTo(-size * .55, -size * .35);
+  context.lineTo(size * .55, size * .35);
+  context.moveTo(size * .55, -size * .35);
+  context.lineTo(-size * .55, size * .35);
+  context.stroke();
+  context.fillStyle = "rgba(140,173,194,.82)";
+  context.font = `500 ${Math.max(7, Math.min(9, width / 70))}px "DM Mono", monospace`;
+  context.textAlign = "center";
+  context.fillText(checkpoint.obstacle.toUpperCase(), 0, size + 17);
+  context.restore();
+
+  const droneX = width * .28 + (state.screen === "flying" ? width * .26 * (1 - state.flightProgress) : 0);
+  const droneY = height * .52 + (state.altitude === "high" ? -height * .12 : state.altitude === "low" ? height * .1 : 0);
+  drawDrone(droneX, droneY, time, Math.max(.72, width / 650));
+
+  if (state.screen === "impact" || state.collisionFlash > 0) {
+    const alpha = Math.max(0, state.collisionFlash);
+    context.fillStyle = `rgba(245,80,103,${alpha * .12})`;
+    context.fillRect(0, 0, width, height);
+  }
+}
+
+function render(timestamp) {
+  const delta = state.lastFrame ? Math.min((timestamp - state.lastFrame) / 1000, .05) : 0;
+  state.lastFrame = timestamp;
+  state.animationTime = timestamp;
+  if (state.screen === "playing") {
+    state.elapsed += delta;
+    updateHud();
+  }
+  if (state.screen === "flying" || state.screen === "impact") {
+    state.elapsed += delta;
+    updateHud();
+  }
+  if (state.screen === "flying" || state.screen === "impact") {
+    state.flightProgress += delta * 1.3;
+    state.collisionFlash = Math.max(0, state.collisionFlash - delta * 1.5);
+    if (state.flightProgress >= 1) advanceFlight();
+  }
+  drawCity(timestamp);
+  drawDeliveryTarget(canvas.clientWidth, canvas.clientHeight, timestamp);
+  drawObstacle(canvas.clientWidth, canvas.clientHeight, timestamp);
+  requestAnimationFrame(render);
+}
+
+document.querySelectorAll(".choice-button").forEach((button) => {
+  button.addEventListener("click", () => choose(button.dataset.choice, button.dataset.value));
+});
+elements.fly.addEventListener("click", flyCheckpoint);
+elements.pause.addEventListener("click", togglePause);
+elements.restart.addEventListener("click", setRestart);
+elements.sound.addEventListener("click", () => {
+  state.soundEnabled = !state.soundEnabled;
+  elements.sound.setAttribute("aria-pressed", String(state.soundEnabled));
+  elements.sound.setAttribute("aria-label", state.soundEnabled ? "Mute sound effects" : "Enable sound effects");
+});
+window.addEventListener("resize", resizeCanvas);
+window.addEventListener("keydown", (event) => {
+  if (event.repeat || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.key === "Escape") {
+    if (state.screen === "playing" || state.screen === "paused") togglePause();
+    return;
+  }
+  if (state.screen !== "playing") return;
+  if (event.key === "1" || event.key.toLowerCase() === "l" || event.key === "ArrowDown") choose("altitude", "low");
+  else if (event.key === "2" || event.key.toLowerCase() === "h" || event.key === "ArrowUp") choose("altitude", "high");
+  else if (event.key === "ArrowLeft") choose("route", "left");
+  else if (event.key === "ArrowRight") choose("route", "right");
+  else if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    flyCheckpoint();
+  }
+});
+
+loadProgress();
+updatePhaseGrid();
+updateHud();
+resizeCanvas();
+requestAnimationFrame(render);
